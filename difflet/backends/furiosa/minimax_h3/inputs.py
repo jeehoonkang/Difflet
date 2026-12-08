@@ -6,9 +6,11 @@ import time
 
 
 class EngineTransformerCall:
-    def __init__(self, pipeline, *, num_text_tokens: int) -> None:
+    def __init__(self, pipeline, *, num_text_tokens: int, cache=None) -> None:
         self.pipeline = pipeline
         self.num_text_tokens = int(num_text_tokens)
+        # An EngineCachePolicy selects the engine's cached call; None runs every block.
+        self.cache = cache
         self.calls = 0
         self.total_seconds = 0.0
 
@@ -127,11 +129,17 @@ class EngineTransformerCall:
             video_mask=[True] * len(video_indices),
             audio_mask=[True] * len(audio_indices),
         )
-        video_output, audio_output = prepared.forward().to_host()
+        if self.cache is None:
+            result = prepared.forward()
+        else:
+            result = prepared.forward_cached(self.cache.decide)
+        video_output, audio_output = result.to_host()
         self.calls += 1
         self.total_seconds += time.perf_counter() - started
         video_tensor = torch.from_numpy(np.asarray(video_output)).unsqueeze(0)
         audio_tensor = torch.from_numpy(np.asarray(audio_output)).unsqueeze(0)
+        if self.cache is not None:
+            self.cache.record(video_tensor)
         return video_tensor, audio_tensor
 
 

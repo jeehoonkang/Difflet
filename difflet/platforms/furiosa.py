@@ -13,6 +13,7 @@ _VISIBLE_CHIPS_ENV = "FURIOSA_VISIBLE_CHIPS"
 
 
 def visible_chip_ids() -> tuple[int, ...]:
+    """The chips ``FURIOSA_VISIBLE_CHIPS`` lists: one group of four per resident replica."""
     raw = os.environ.get(_VISIBLE_CHIPS_ENV, "").strip()
     try:
         chips = tuple(int(part.strip()) for part in raw.split(",") if part.strip())
@@ -21,15 +22,38 @@ def visible_chip_ids() -> tuple[int, ...]:
             f"{_VISIBLE_CHIPS_ENV} must be a comma-separated list of chip IDs"
         ) from exc
     if (
-        len(chips) != RNGD_CHIP_COUNT
-        or len(set(chips)) != RNGD_CHIP_COUNT
-        or min(chips, default=-1) < 0
+        not chips
+        or len(chips) % RNGD_CHIP_COUNT
+        or len(set(chips)) != len(chips)
+        or min(chips) < 0
     ):
         raise ValueError(
-            f"MiniMax-H3 requires exactly {RNGD_CHIP_COUNT} distinct nonnegative IDs "
-            f"in {_VISIBLE_CHIPS_ENV}"
+            f"MiniMax-H3 requires distinct nonnegative IDs in {_VISIBLE_CHIPS_ENV}, "
+            f"{RNGD_CHIP_COUNT} per resident replica"
         )
     return chips
+
+
+def replica_positions(index: int) -> tuple[int, ...]:
+    """Positions in ``FURIOSA_VISIBLE_CHIPS`` of replica ``index``'s four chips."""
+    start = int(index) * RNGD_CHIP_COUNT
+    return tuple(range(start, start + RNGD_CHIP_COUNT))
+
+
+def bind_replica_chips(positions) -> tuple[int, ...]:
+    """Narrow ``FURIOSA_VISIBLE_CHIPS`` to the chips at ``positions`` of the inherited list, so
+    a replica's engine opens its own four chips as positions 0..3. Run in the worker process."""
+    chips = visible_chip_ids()
+    positions = tuple(int(position) for position in positions)
+    if len(positions) != RNGD_CHIP_COUNT or any(
+        position < 0 or position >= len(chips) for position in positions
+    ):
+        raise ValueError(
+            f"replica chip positions {positions} do not fit {_VISIBLE_CHIPS_ENV}={chips}"
+        )
+    selected = tuple(chips[position] for position in positions)
+    os.environ[_VISIBLE_CHIPS_ENV] = ",".join(str(chip) for chip in selected)
+    return selected
 
 
 def _raise_open_file_limit() -> None:
@@ -58,6 +82,10 @@ class FuriosaPlatform(Platform):
     def prepare_runtime(self, parallel) -> None:
         del parallel
         chips = visible_chip_ids()
+        if len(chips) != RNGD_CHIP_COUNT:
+            raise ValueError(
+                f"a MiniMax-H3 worker opens {RNGD_CHIP_COUNT} chips; it sees {chips}"
+            )
         _raise_open_file_limit()
         print(
             f"[difflet serve] Furiosa RNGD chips {chips}; using all {RNGD_PE_COUNT} PEs per chip",
@@ -76,6 +104,8 @@ __all__ = [
     "FuriosaPlatform",
     "RNGD_CHIP_COUNT",
     "RNGD_PE_COUNT",
+    "bind_replica_chips",
     "create_platform",
+    "replica_positions",
     "visible_chip_ids",
 ]

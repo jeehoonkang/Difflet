@@ -164,6 +164,16 @@ def _refuse_unsupported_replicas(dp_degree: int, platform) -> None:
         return
     from difflet.serving.errors import feature_not_supported
 
+    if platform.capabilities.flow == "furiosa":
+        from difflet.platforms.furiosa import RNGD_CHIP_COUNT, visible_chip_ids
+
+        chips = visible_chip_ids()
+        if dp_degree * RNGD_CHIP_COUNT != len(chips):
+            raise feature_not_supported(
+                f"--dp-degree {dp_degree} needs {dp_degree * RNGD_CHIP_COUNT} RNGD chips in "
+                f"FURIOSA_VISIBLE_CHIPS ({RNGD_CHIP_COUNT} per replica); it lists {chips}"
+            )
+        return
     if platform.capabilities.flow != "gpu":
         raise feature_not_supported(
             f"--dp-degree {dp_degree}: data-parallel serving replicas (one resident worker "

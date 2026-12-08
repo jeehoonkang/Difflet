@@ -41,6 +41,7 @@ class FuriosaMiniMaxH3Resident:
         num_frames: int,
         text_bucket: int,
         log,
+        cache_config=None,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.resolved_source_id = resolved_source_id
@@ -49,6 +50,8 @@ class FuriosaMiniMaxH3Resident:
         self.num_frames = int(num_frames)
         self.text_bucket = int(text_bucket)
         self._log = log
+        # EngineCacheConfig: Difflet's TeaCache mode on the engine's cached call, or None.
+        self.cache_config = cache_config
         self.pipeline = None
         self.tokenizer = None
         self.video_stats = None
@@ -103,7 +106,8 @@ class FuriosaMiniMaxH3Resident:
         self._log(
             f"opt-engine {version('furiosa-opt-engine')} loaded checkpoint "
             f"{self.resolved_source_id} on {RNGD_CHIP_COUNT} chips ({self.width}x{self.height}, "
-            f"{self.num_frames} frames; text bucket {self.text_bucket}) in "
+            f"{self.num_frames} frames; text bucket {self.text_bucket}; step cache "
+            f"{self.cache_config.label if self.cache_config else 'off'}) in "
             f"{time.perf_counter() - load_started:.1f}s"
         )
 
@@ -140,9 +144,16 @@ class FuriosaMiniMaxH3Resident:
             conditioning = self._encode(prompt)
             seconds["text"] = time.perf_counter() - started
             check("after text encoding")
+            cache = None
+            if self.cache_config is not None:
+                from difflet.backends.furiosa.minimax_h3.teacache import EngineCachePolicy
+
+                # The schedule's grid has `steps` points, so the loop makes steps - 1 calls.
+                cache = EngineCachePolicy(self.cache_config, num_steps=int(steps) - 1)
             transformer = EngineTransformerCall(
                 self.pipeline,
                 num_text_tokens=conditioning["num_text_tokens"],
+                cache=cache,
             )
             denoise_start = time.perf_counter()
             output = denoise_minimax_h3_t2va(
@@ -164,6 +175,9 @@ class FuriosaMiniMaxH3Resident:
             )
             seconds["denoise"] = time.perf_counter() - denoise_start
             seconds["dit_step_mean"] = transformer.mean_step_seconds
+            if cache is not None:
+                seconds["dit_calls"] = float(transformer.calls)
+                seconds["cached_steps"] = float(cache.cached_steps)
             check("after denoising")
             decode_start = time.perf_counter()
             video = self._decode_video(output.video_latents)
@@ -174,7 +188,9 @@ class FuriosaMiniMaxH3Resident:
         finally:
             self.pipeline.transformer.reset_cache()
 
-        self._log("request: " + ", ".join(f"{key} {value:.2f}s" for key, value in seconds.items()))
+        self._log("request: " + ", ".join(
+            f"{key} {value:.0f}" if key in ("dit_calls", "cached_steps") else f"{key} {value:.2f}s"
+            for key, value in seconds.items()))
         return ResidentRequestResult(
             video=video,
             audio=audio,

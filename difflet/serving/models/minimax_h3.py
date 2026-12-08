@@ -196,13 +196,14 @@ def _prepare_furiosa_runtime(
         or profile.torch_compile
         or profile.attention not in (None, "cte")
         or profile.quant is not None
-        or profile.teacache_speedup is not None
-        or profile.teacache_cadence is not None
-        or profile.teacache_online_delta is not None
     ):
         raise ValueError("RNGD MiniMax-H3 profile contains an unsupported serving option")
     visible_chip_ids()
     _furiosa_text_buckets()
+    # A bad step-cache mode fails here, before a worker loads 135 GB.
+    from difflet.backends.furiosa.minimax_h3.teacache import EngineCacheConfig
+
+    EngineCacheConfig.from_profile(profile)
     print(f"[difflet serve] resolving pinned FL2VA weights for {model_id}", flush=True)
     source = resolve_hf_model_source(
         model_id,
@@ -290,6 +291,7 @@ def _prepare_furiosa_worker(profile: ServingProfile) -> None:
 
 def _create_furiosa_resident(*, runtime, profile, modes, log):
     from difflet.backends.furiosa.minimax_h3.resident import FuriosaMiniMaxH3Resident
+    from difflet.backends.furiosa.minimax_h3.teacache import EngineCacheConfig
 
     if set(modes) != {0}:
         raise ValueError("RNGD MiniMax-H3 currently serves text-to-video only")
@@ -301,6 +303,7 @@ def _create_furiosa_resident(*, runtime, profile, modes, log):
         num_frames=profile.num_frames,
         text_bucket=modes[0],
         log=log,
+        cache_config=EngineCacheConfig.from_profile(profile),
     )
 
 
@@ -357,8 +360,10 @@ def _validate_profile(profile: ServingProfile, *, expected_model_id: str | None 
             raise ValueError("MiniMax-H3 serving runs CP as cp_mode 'ulysses' or 'gather_kv'")
         if mode == "ulysses" and _NUM_HEADS % (tp * cp):
             raise ValueError(f"MiniMax-H3 Ulysses needs {_NUM_HEADS} heads divisible by tp*cp")
-    if profile.teacache_speedup is not None or profile.teacache_cadence is not None or (
-            profile.teacache_online_delta is not None):
+    if not _is_furiosa_backend() and (
+            profile.teacache_speedup is not None or profile.teacache_cadence is not None
+            or profile.teacache_online_delta is not None):
+        # The Furiosa engine keeps H3's step cache on device (forward_cached).
         raise ValueError("MiniMax-H3 resident serving does not support TeaCache")
 
 
