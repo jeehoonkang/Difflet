@@ -23,8 +23,8 @@ from difflet.platforms import (
 
 
 def available_backends() -> tuple[str, ...]:
-    """Every name ``resolve_backend_name`` accepts, sorted (the CLI ``--backend`` choices)."""
-    return tuple(sorted(_BACKEND_FACTORIES))
+    """Backends supported by generic compile/generate/run CLI flags."""
+    return tuple(sorted(name for name in _BACKEND_FACTORIES if name != "furiosa"))
 
 
 def current_backend() -> str:

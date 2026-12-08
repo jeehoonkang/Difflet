@@ -1273,6 +1273,23 @@ def _apply_worker_runtime_environment(runtime: ResolvedRuntimeBundle) -> None:
     if (child.world_size, child.local_world_size, child.rank, child.local_rank) != (1, 1, 0, 0):
         raise ValueError("P0 resident worker child distributed environment must be 1/1/0/0")
 
+    from difflet.platforms import current_platform
+
+    if current_platform().capabilities.flow == "furiosa":
+        # Furiosa owns RNGD device visibility; never bind its worker to Neuron cores.
+        for name in (
+            "NEURON_RT_VISIBLE_CORES",
+            "NEURON_RT_NUM_CORES",
+            "NEURON_RT_VIRTUAL_CORE_SIZE",
+            "NEURON_LOGICAL_NC_CONFIG",
+        ):
+            os.environ.pop(name, None)
+        os.environ["WORLD_SIZE"] = str(child.world_size)
+        os.environ["LOCAL_WORLD_SIZE"] = str(child.local_world_size)
+        os.environ["RANK"] = str(child.rank)
+        os.environ["LOCAL_RANK"] = str(child.local_rank)
+        return
+
     if _on_native_neuron():
         # Every replica sees the allocation's cores; the backend keeps core LOCAL_RANK of them.
         # RANK/WORLD_SIZE stay as _initialize_replica_runtime set them (one replica: 1/0), and
