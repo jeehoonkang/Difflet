@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import resource
 
 from difflet.platforms.base import Platform, PlatformCapabilities
 
@@ -31,6 +32,17 @@ def visible_chip_ids() -> tuple[int, ...]:
     return chips
 
 
+def _raise_open_file_limit() -> None:
+    """The engine page-locks each resident weight piece as its own DMA-buf file descriptor
+    (about 1.6k for MiniMax-H3), so the common 1024 soft limit fails the load with "cannot
+    page-lock". Raise the soft limit to the hard one, as vLLM does at startup."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = hard if hard != resource.RLIM_INFINITY else max(soft, 1 << 20)
+    if soft == resource.RLIM_INFINITY or soft >= target:
+        return
+    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+
 class FuriosaPlatform(Platform):
     name = "furiosa"
     display_name = "Furiosa RNGD"
@@ -46,6 +58,7 @@ class FuriosaPlatform(Platform):
     def prepare_runtime(self, parallel) -> None:
         del parallel
         chips = visible_chip_ids()
+        _raise_open_file_limit()
         print(
             f"[difflet serve] Furiosa RNGD chips {chips}; using all {RNGD_PE_COUNT} PEs per chip",
             flush=True,

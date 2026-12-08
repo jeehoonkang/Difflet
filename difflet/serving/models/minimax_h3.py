@@ -208,32 +208,36 @@ def _prepare_furiosa_runtime(
         model_id,
         revision=_FURIOSA_REVISION,
         download_policy=download_policy,
-        allow_patterns=("FL2VA/**",),
+        # FL2VA holds the components; the two scheduler configs live at the snapshot root.
+        allow_patterns=("FL2VA/**", "scheduler/*", "audio_scheduler/*"),
     )
-    model_dir = Path(source.pinned_model_path) / "FL2VA"
+    snapshot_dir = Path(source.pinned_model_path)
+    model_dir = snapshot_dir / "FL2VA"
     required_files = (
         model_dir / "model_index.json",
         model_dir / "transformer" / "config.json",
         model_dir / "text_encoder" / "config.json",
         model_dir / "video_vae" / "config.json",
         model_dir / "audio_vae" / "config.json",
-        model_dir / "scheduler" / "scheduler_config.json",
-        model_dir / "audio_scheduler" / "scheduler_config.json",
+        snapshot_dir / "scheduler" / "scheduler_config.json",
+        snapshot_dir / "audio_scheduler" / "scheduler_config.json",
     )
     missing = [str(path) for path in required_files if not path.is_file()]
     if not (model_dir / "tokenizer").is_dir():
         missing.append(str(model_dir / "tokenizer"))
     for component in ("transformer", "text_encoder", "video_vae", "audio_vae"):
         weights = model_dir / component
-        if not any(weights.glob("*.safetensors")) and not any(
-            weights.glob("*.safetensors.index.json")
+        # The video VAE keeps its weights under ``video_vae/source/``.
+        if not any(weights.rglob("*.safetensors")) and not any(
+            weights.rglob("*.safetensors.index.json")
         ):
             missing.append(f"{weights} (safetensors weights/index)")
     if missing:
         raise FileNotFoundError(
             "pinned FL2VA snapshot is incomplete for furiosa-opt-engine: " + ", ".join(missing)
         )
-    source = replace(source, pinned_model_path=str(model_dir.resolve()))
+    # Keep the snapshot-relative path: the scheduler configs are found beside it.
+    source = replace(source, pinned_model_path=str(model_dir))
     process = DistributedProcessEnvironment(1, 1, 0, 0)
     allocation = WorkerAllocationSpec(
         allocation_id="minimax-h3-rngd",

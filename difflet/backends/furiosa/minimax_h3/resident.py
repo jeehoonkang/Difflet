@@ -96,7 +96,10 @@ class FuriosaMiniMaxH3Resident:
         self.pipeline = pipeline
         from difflet.models.minimax_h3.pipeline import load_minimax_h3_schedulers
 
-        self.video_scheduler, self.audio_scheduler = load_minimax_h3_schedulers(self.model_dir)
+        # The scheduler configs sit beside FL2VA at the snapshot root, not inside it.
+        self.video_scheduler, self.audio_scheduler = load_minimax_h3_schedulers(
+            self.model_dir.parent
+        )
         self._log(
             f"opt-engine {version('furiosa-opt-engine')} loaded checkpoint "
             f"{self.resolved_source_id} on {RNGD_CHIP_COUNT} chips ({self.width}x{self.height}, "
@@ -121,6 +124,8 @@ class FuriosaMiniMaxH3Resident:
             raise ValueError("RNGD MiniMax-H3 currently supports text-to-video only")
         if self.pipeline is None or self.tokenizer is None:
             raise RuntimeError("FuriosaMiniMaxH3Resident.load() must run before generation")
+
+        import torch
 
         from difflet.models.minimax_h3.pipeline import denoise_minimax_h3_t2va
 
@@ -152,6 +157,9 @@ class FuriosaMiniMaxH3Resident:
                 seed=int(seed),
                 video_scheduler=self.video_scheduler,
                 audio_scheduler=self.audio_scheduler,
+                # The engine takes FP32 latents (it is not a BF16 graph like Neuron's); a BF16
+                # round trip of the latents every step drifts from the reference trajectory.
+                model_dtype=torch.float32,
                 step_callback=lambda index: check(f"after denoise step {index + 1}/{steps}"),
             )
             seconds["denoise"] = time.perf_counter() - denoise_start
