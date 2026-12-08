@@ -1,4 +1,4 @@
-"""MiniMax-H3 resident serving on the native neuron backend (``DIFFLET_BACKEND=neuron``).
+"""MiniMax-H3 resident serving on Neuron and Furiosa RNGD backends.
 
 One opaque stage runs a request end to end on every rank of the worker's mesh
 (``NeuronMiniMaxH3Resident``): the conditioner loaded and released per request, the resident
@@ -7,7 +7,7 @@ primary replica decodes the audio on the host and writes the MP4 with its stereo
 other replicas run the collectives and return an empty descriptor (the engine keeps the
 primary's reply).
 
-The profile is static: one canvas, one frame count and one text bucket (a prompt longer than
+Neuron's profile is static: one canvas, one frame count and one text bucket (a prompt longer than
 the bucket is refused before it reaches the worker). The NEFFs live in the backend's compile
 cache under ``--cache-dir``; there is no separate compile artifact, so the first start at a new
 profile compiles the blocks (tens of minutes at 768p) and later starts reuse them.
@@ -24,7 +24,7 @@ import tempfile
 import time
 import wave
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +68,9 @@ _MIN_FRAMES, _MAX_FRAMES = 120, 360
 _FRAMES_PER_CHUNK, _LATENTS_PER_CHUNK = 17, 5
 _MAX_INFERENCE_STEPS = 200
 _MAX_SEED = 2**63 - 1
+_FURIOSA_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
+_FURIOSA_TEXT_BUCKETS = (512, 1024, 2048)
+_FURIOSA_TEXT_BUCKET_ENV = "FURIOSA_H3_TEXT_BUCKET"
 _TEXT_BUCKETS = (128, 256, 512, 1024)
 _FL2VA_TEXT_BUCKETS = (2048, 3072, 4096)
 #: The text-only mode's bucket (prompt tokens); an FL2VA value (2048/3072/4096) is taken as the
@@ -129,9 +132,172 @@ def describe_modes(modes) -> str:
 def _backend_name() -> str | None:
     try:
         from difflet.backends.registry import current_backend
-    except Exception:  # noqa: BLE001 - registry is optional on old installs
+    except ImportError:  # registry was optional on older Difflet installations
         return None
     return current_backend()
+
+
+def _is_furiosa_backend() -> bool:
+    return _backend_name() == "furiosa"
+
+
+def _furiosa_text_buckets() -> dict[int, int]:
+    raw = os.environ.get(_FURIOSA_TEXT_BUCKET_ENV, "2048").strip() or "2048"
+    try:
+        bucket = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{_FURIOSA_TEXT_BUCKET_ENV} must be one of {_FURIOSA_TEXT_BUCKETS}"
+        ) from exc
+    if bucket not in _FURIOSA_TEXT_BUCKETS:
+        raise ValueError(f"{_FURIOSA_TEXT_BUCKET_ENV} must be one of {_FURIOSA_TEXT_BUCKETS}")
+    return {0: bucket}
+
+
+def _active_text_buckets() -> dict[int, int]:
+    if _is_furiosa_backend():
+        return _furiosa_text_buckets()
+    return text_buckets()
+
+
+def _prepare_furiosa_runtime(
+    *,
+    model_id: str,
+    revision: str | None,
+    profile: ServingProfile,
+    pipeline_definition,
+    download_policy: DownloadPolicy,
+    compile_policy: CompilePolicy,
+) -> ResolvedRuntimeBundle:
+    from difflet.platforms.furiosa import RNGD_CHIP_COUNT, visible_chip_ids
+
+    _validate_profile(profile, expected_model_id=model_id)
+    if revision not in (None, _FURIOSA_REVISION):
+        raise ValueError(f"RNGD MiniMax-H3 requires revision {_FURIOSA_REVISION}")
+    if (profile.height, profile.width, profile.num_frames) != (768, 1344, 124):
+        raise ValueError(
+            "RNGD MiniMax-H3 currently requires 1344x768 resolution and 124 frames; "
+            "the Furiosa engine video decoder uses a fixed latent shape"
+        )
+    if profile.cache_dir is not None:
+        raise ValueError("RNGD MiniMax-H3 does not use Difflet's compile cache (--cache-dir)")
+    if keyframe_modes() != (0,):
+        raise ValueError("RNGD MiniMax-H3 currently serves text-to-video only")
+    if str(getattr(compile_policy, "value", compile_policy)) == "force":
+        raise ValueError("RNGD MiniMax-H3 uses the engine runtime and has no Difflet compile cache")
+    parallel = profile.parallel
+    if int(parallel.tp_degree) != RNGD_CHIP_COUNT or int(parallel.cp_degree) != 1:
+        raise ValueError(f"RNGD MiniMax-H3 requires TP{RNGD_CHIP_COUNT} across its engine pipeline")
+    if (
+        parallel.cfg_parallel_enabled
+        or parallel.sp_enabled
+        or int(parallel.dp_degree) != 1
+        or profile.host_vae
+        or profile.torch_compile
+        or profile.attention not in (None, "cte")
+        or profile.quant is not None
+        or profile.teacache_speedup is not None
+        or profile.teacache_cadence is not None
+        or profile.teacache_online_delta is not None
+    ):
+        raise ValueError("RNGD MiniMax-H3 profile contains an unsupported serving option")
+    visible_chip_ids()
+    _furiosa_text_buckets()
+    print(f"[difflet serve] resolving pinned FL2VA weights for {model_id}", flush=True)
+    source = resolve_hf_model_source(
+        model_id,
+        revision=_FURIOSA_REVISION,
+        download_policy=download_policy,
+        allow_patterns=("FL2VA/**",),
+    )
+    model_dir = Path(source.pinned_model_path) / "FL2VA"
+    required_files = (
+        model_dir / "model_index.json",
+        model_dir / "transformer" / "config.json",
+        model_dir / "text_encoder" / "config.json",
+        model_dir / "video_vae" / "config.json",
+        model_dir / "audio_vae" / "config.json",
+        model_dir / "scheduler" / "scheduler_config.json",
+        model_dir / "audio_scheduler" / "scheduler_config.json",
+    )
+    missing = [str(path) for path in required_files if not path.is_file()]
+    if not (model_dir / "tokenizer").is_dir():
+        missing.append(str(model_dir / "tokenizer"))
+    for component in ("transformer", "text_encoder", "video_vae", "audio_vae"):
+        weights = model_dir / component
+        if not any(weights.glob("*.safetensors")) and not any(
+            weights.glob("*.safetensors.index.json")
+        ):
+            missing.append(f"{weights} (safetensors weights/index)")
+    if missing:
+        raise FileNotFoundError(
+            "pinned FL2VA snapshot is incomplete for furiosa-opt-engine: " + ", ".join(missing)
+        )
+    source = replace(source, pinned_model_path=str(model_dir.resolve()))
+    process = DistributedProcessEnvironment(1, 1, 0, 0)
+    allocation = WorkerAllocationSpec(
+        allocation_id="minimax-h3-rngd",
+        requested_num_cores=RNGD_CHIP_COUNT,
+        effective_num_cores=RNGD_CHIP_COUNT,
+        world_size=1,
+    )
+    plan = RuntimePlan(
+        mode="resident",
+        profile_identity="minimax-h3-rngd-4chip",
+        environment=RuntimeEnvironment(
+            available_core_ids=tuple(range(RNGD_CHIP_COUNT)),
+            num_cores_override=None,
+            virtual_core_size_override=None,
+            logical_nc_config_override=None,
+            inherited_distributed=process,
+            child_distributed=process,
+        ),
+        allocations=(allocation,),
+        stages=(
+            StageRuntimeSpec(
+                stage_id=_STAGE_ID,
+                allocation_id=allocation.allocation_id,
+                topology=ParallelTopology(
+                    tp_degree=RNGD_CHIP_COUNT,
+                    cp_degree=1,
+                    world_size=RNGD_CHIP_COUNT,
+                ),
+                artifact_id=None,
+                placement="furiosa",
+            ),
+        ),
+    )
+    plan.validate_against(pipeline_definition)
+    return ResolvedRuntimeBundle(
+        profile=profile,
+        source=source,
+        pipeline_definition=pipeline_definition,
+        runtime_plan=plan,
+        compile_specs=(),
+        artifacts=ArtifactSet(()),
+    )
+
+
+def _prepare_furiosa_worker(profile: ServingProfile) -> None:
+    from difflet.backends import get_backend
+
+    get_backend("furiosa").prepare_runtime(profile.parallel)
+
+
+def _create_furiosa_resident(*, runtime, profile, modes, log):
+    from difflet.backends.furiosa.minimax_h3.resident import FuriosaMiniMaxH3Resident
+
+    if set(modes) != {0}:
+        raise ValueError("RNGD MiniMax-H3 currently serves text-to-video only")
+    return FuriosaMiniMaxH3Resident(
+        model_dir=runtime.source.pinned_model_path,
+        resolved_source_id=runtime.source.resolved_source_id,
+        height=profile.height,
+        width=profile.width,
+        num_frames=profile.num_frames,
+        text_bucket=modes[0],
+        log=log,
+    )
 
 
 def _is_primary_replica() -> bool:
@@ -261,9 +427,18 @@ class MiniMaxH3ServingArtifactPreparer:
     def prepare_runtime(self, profile: ServingProfile, *, download_policy: DownloadPolicy,
                         compile_policy: CompilePolicy) -> ResolvedRuntimeBundle:
         _validate_profile(profile, expected_model_id=self.model_id)
-        _require_neuron_backend()
         if profile.revision != self.revision:
             raise ValueError("MiniMax-H3 preparer revision must match the serving profile")
+        if _is_furiosa_backend():
+            return _prepare_furiosa_runtime(
+                model_id=self.model_id,
+                revision=self.revision,
+                profile=profile,
+                pipeline_definition=_pipeline_definition(),
+                download_policy=download_policy,
+                compile_policy=compile_policy,
+            )
+        _require_neuron_backend()
         text_buckets()  # a bad mode or bucket fails here, before the workers start
         # --attention const-max: set before the engine spawns the ranks, which inherit it
         # (the attention module reads it once, at import).
@@ -299,7 +474,7 @@ class MiniMaxH3ServingRequestValidator:
         _validate_profile(runtime.profile)
         self.runtime = runtime
         self.model_id = runtime.profile.model_id
-        self.buckets = text_buckets()
+        self.buckets = _active_text_buckets()
         self._tokenizer = None
 
     def preload(self) -> None:
@@ -314,6 +489,11 @@ class MiniMaxH3ServingRequestValidator:
                                    "MiniMax-H3 profile")
         if request.output_format != "mp4":
             raise invalid_extra_body("MiniMax-H3 serving only supports MP4 output")
+        if _is_furiosa_backend():
+            if getattr(request.video, "keyframes", ()):
+                raise invalid_extra_body(
+                    "Furiosa MiniMax-H3 currently supports text-to-video only"
+                )
         if type(request.num_inference_steps) is not int or not (
                 2 <= request.num_inference_steps <= _MAX_INFERENCE_STEPS):
             raise invalid_extra_body("MiniMax-H3 num_inference_steps must be an integer "
@@ -480,17 +660,24 @@ class MiniMaxH3PipelineRunner:
             def should_stop() -> bool:
                 return request_should_stop(context)
 
-            from difflet.backends.neuron.minimax_h3.resident import ResidentRequestCancelled
-
             images = keyframe_images(request)
             try:
                 result = self.resident.generate(
                     request.prompt, steps=request.num_inference_steps, seed=request.seed,
                     scratch_dir=shared, should_stop=should_stop,
                     first_image=images.get("first"), last_image=images.get("last"))
-            except ResidentRequestCancelled as exc:
-                # Every rank stopped at the same step; report it the way the engine expects.
-                raise asyncio.CancelledError(str(exc)) from exc
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not _is_furiosa_backend():
+                    from difflet.backends.neuron.minimax_h3.resident import (
+                        ResidentRequestCancelled,
+                    )
+
+                    if isinstance(exc, ResidentRequestCancelled):
+                        # Every rank stopped at the same step; report it the way the engine expects.
+                        raise asyncio.CancelledError(str(exc)) from exc
+                raise
             del scratch
         context.cancellation.throw_if_cancelled()
         if not primary:
@@ -558,30 +745,42 @@ class MiniMaxH3ServingStageAdapter:
     async def create_loaded_runners(
         self, runtime: ResolvedRuntimeBundle,
     ) -> OrderedDict[str, ErasedStageRunner]:
-        from difflet.backends import get_backend
-        from difflet.backends.neuron.minimax_h3.resident import NeuronMiniMaxH3Resident
-
         profile = runtime.profile
         _validate_profile(profile, expected_model_id=self.model_id)
-        _require_neuron_backend()
         self.active_profile = profile
-        if profile.cache_dir and not os.environ.get("DIFFLET_COMPILE_CACHE"):
+        if (
+            not _is_furiosa_backend()
+            and profile.cache_dir
+            and not os.environ.get("DIFFLET_COMPILE_CACHE")
+        ):
             # The NEFF/HLO caches live under --cache-dir, as for `difflet generate`.
             os.environ["DIFFLET_COMPILE_CACHE"] = str(Path(profile.cache_dir).expanduser()
                                                       .resolve())
-        get_backend("neuron").prepare_runtime(profile.parallel)
-        resident = NeuronMiniMaxH3Resident(
-            model_dir=runtime.source.pinned_model_path, parallel=profile.parallel,
-            height=profile.height, width=profile.width, num_frames=profile.num_frames,
-            modes=text_buckets(), cache_dir=profile.cache_dir,
-            # Worker processes do not inherit the serve logging config; like every serving
-            # adapter, worker-side progress goes to stdout under the [difflet serve] prefix.
-            log=lambda message: print(f"[difflet serve] MiniMax-H3: {message}", flush=True))
+        if not _is_furiosa_backend():
+            from difflet.backends import get_backend
+            from difflet.backends.neuron.minimax_h3.resident import NeuronMiniMaxH3Resident
+
+            _require_neuron_backend()
+            get_backend("neuron").prepare_runtime(profile.parallel)
+            resident = NeuronMiniMaxH3Resident(
+                model_dir=runtime.source.pinned_model_path, parallel=profile.parallel,
+                height=profile.height, width=profile.width, num_frames=profile.num_frames,
+                modes=text_buckets(), cache_dir=profile.cache_dir,
+                log=lambda message: print(f"[difflet serve] MiniMax-H3: {message}", flush=True))
+        else:
+            _prepare_furiosa_worker(profile)
+            resident = _create_furiosa_resident(
+                runtime=runtime,
+                profile=profile,
+                modes=_active_text_buckets(),
+                log=lambda message: print(f"[difflet serve] MiniMax-H3: {message}", flush=True),
+            )
         print(f"[difflet serve] loading MiniMax-H3 worker profile {profile}", flush=True)
         resident.load()
-        from difflet.backends.neuron.serving import check_attention_kernel
+        if not _is_furiosa_backend():
+            from difflet.backends.neuron.serving import check_attention_kernel
 
-        check_attention_kernel(profile)
+            check_attention_kernel(profile)
         runner = ValidatedStageRunner(MiniMaxH3PipelineRunner(resident, profile),
                                       MiniMaxH3InitialPayload, MiniMaxH3FinalPayload)
         print("[difflet serve] MiniMax-H3 worker loaded", flush=True)
@@ -609,9 +808,14 @@ class MiniMaxH3ServingStageAdapter:
             video=VideoGenerateOptions(num_frames=int(profile.num_frames),
                                        fps=int(profile.output_fps),
                                        output_target=self._smoke.file_target(),
-                                       # The largest mode: the vision path end to end.
-                                       keyframes=smoke_keyframes(max(keyframe_modes()),
-                                                                 profile)),
+                                       # Exercise keyframes only when this executor implements
+                                       # Difflet's FL2VA contract.
+                                       keyframes=smoke_keyframes(
+                                           max(keyframe_modes())
+                                           if not _is_furiosa_backend()
+                                           else 0,
+                                           profile,
+                                       )),
         )
 
     def validate_smoke_output(self, output: GenerateOutput) -> None:

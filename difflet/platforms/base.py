@@ -25,7 +25,8 @@ class PlatformCapabilities:
     single_process_multi_core: bool
     supports_torchrun_mpmd: bool
     #: Which application, CLI and serving path the platform runs: ``"neuron"`` (staged NEFFs),
-    #: ``"tpu"``, ``"gpu"`` (the generic eager flow in ``difflet.backends.gpu``) or ``"cpu"``.
+    #: ``"tpu"``, ``"gpu"`` (the generic eager flow in ``difflet.backends.gpu``), ``"cpu"``,
+    #: or ``"furiosa"`` (RNGD serving).
     flow: str = "neuron"
     #: The parallel modes this platform implements.
     parallel_modes: frozenset[str] = PARALLEL_MODES

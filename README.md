@@ -63,6 +63,7 @@ Three entry points share one engine:
 | NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
+| Furiosa RNGD | `furiosa` | 🧪 Experimental | MiniMax-H3 text-to-video | TP4 across four chips | `difflet serve` only; install with `.[furiosa]` |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
 | AMD ROCm | `rocm` | Planned | — | — | — |
 
@@ -366,6 +367,22 @@ huggingface-cli login         # for gated repos such as FLUX.1-dev
 `neuronx-distributed`, `nki`) plus the `difflet` CLI. Recent Neuron DLAMI releases no
 longer ship the old `/opt/aws_neuronx_venv_pytorch_2_9_nxd_inference` venv, so the repo
 builds its own.
+
+**On Furiosa RNGD (MiniMax-H3 serving):**
+
+```bash
+git clone https://github.com/jeehoonkang/Difflet.git
+cd Difflet
+# Once this backend change is merged to the fork's main branch:
+uv sync --extra furiosa
+export FURIOSA_VISIBLE_CHIPS=0,1,2,3
+export DIFFLET_BACKEND=furiosa
+difflet serve --model-id MiniMaxAI/MiniMax-H3
+```
+
+The initial backend supports text prompts only at 1344×768, 124 frames, and 24 FPS. It requires
+access to the gated model weights and four available RNGD chips. This path is experimental and has
+not completed hardware verification.
 
 Sanity-check without touching the device (either backend):
 

@@ -42,15 +42,17 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
     if current_backend() == "tpu":
         entry.require_backend("tpu")
     from difflet.platforms import current_platform
+    from difflet.serving.errors import feature_not_supported
 
     tp_degree = options.tp_degree
     platform = current_platform()
+    if platform.capabilities.flow == "furiosa" and entry.name != "minimax_h3":
+        raise feature_not_supported(
+            f"model type {entry.name!r} is not enabled for serving on the "
+            f"{platform.display_name} backend; MiniMax-H3 is the only supported model"
+        )
     on_gpu = platform.capabilities.flow == "gpu"
     normalized = options.model_id.rstrip("/")
-    # The GPU flow's refusals are DiffletServingErrors, so `difflet serve` exits with the
-    # message.
-    from difflet.serving.errors import feature_not_supported
-
     if on_gpu:
         # A GPU-flow model's serving metadata comes from its GPU spec.
         metadata = _gpu_serving_metadata(entry.name, options.model_id, platform)

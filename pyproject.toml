@@ -28,8 +28,8 @@ classifiers = [
 # `pip install -e .` downgrade the venv's Neuron packages to older builds.
 # Only declare what the venv does not already supply.
 #
-# The Neuron venv is a hard requirement for difflet — this file is not a
-# standalone install spec and installing outside that venv is unsupported.
+# The default install targets the prebuilt Neuron environment. Backend-specific extras declare
+# the additional dependencies needed on other accelerator hosts.
 dependencies = [
     "diffusers==0.38.0",                          # pinned: pipeline/transformer forks track this exact API
     "av",                                         # video I/O (Wan/Hunyuan output) — difflet/serving/video_media.py
@@ -74,6 +74,12 @@ ltx2-cuda = [
     "triton==3.7.1",
     "transformers==5.20.1",
     "hf_transfer",
+]
+# MiniMax-H3 serving on Furiosa RNGD. The engine provides the vISA-backed model runtime.
+furiosa = [
+    "furiosa-opt-engine @ git+https://github.com/furiosa-ai/furiosa-opt-models.git@10a8388601b212fe467d8e2485ab43f7e4168a35#subdirectory=crates/furiosa-opt-engine",
+    "numpy>=1.26",
+    "torch>=2.4",
 ]
 dev = [
     "difflet-diffusion[test]",
