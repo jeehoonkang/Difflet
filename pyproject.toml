@@ -105,7 +105,8 @@ include = ["difflet*"]
 exclude = ["tests*", "examples*", "benchmark*", "scripts*", "docs*"]
 
 [tool.setuptools.package-data]
-difflet = ["py.typed", "bench/*.yaml", "bench/suites/*.yaml", "serving/gateway/*.svg"]
+difflet = ["py.typed", "bench/*.yaml", "bench/suites/*.yaml", "serving/gateway/*.svg",
+           "backends/furiosa/minimax_h3/*.json"]
 
 [tool.black]
 line-length = 100

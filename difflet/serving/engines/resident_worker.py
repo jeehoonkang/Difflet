@@ -1288,6 +1288,11 @@ def _apply_worker_runtime_environment(runtime: ResolvedRuntimeBundle) -> None:
         os.environ["LOCAL_WORLD_SIZE"] = str(child.local_world_size)
         os.environ["RANK"] = str(child.rank)
         os.environ["LOCAL_RANK"] = str(child.local_rank)
+        # A replica's core ids are positions in the inherited FURIOSA_VISIBLE_CHIPS (replica i
+        # holds 4i..4i+3); narrow the variable so its engine opens those chips.
+        from difflet.platforms.furiosa import bind_replica_chips
+
+        bind_replica_chips(visible_core_ids)
         return
 
     if _on_native_neuron():

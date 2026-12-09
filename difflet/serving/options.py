@@ -165,7 +165,13 @@ class ServeOptions:
 _PROBE_FREE_TEACACHE_SERVING_MODELS = frozenset(
     {"flux", "qwen_image", "wan", "hunyuan_video", "hunyuan_video_15", "ltx_2"}
 )
-_PROBE_FREE_TEACACHE_SERVING_BACKENDS = frozenset({"tpu", "neuron"})
+_PROBE_FREE_TEACACHE_SERVING_BACKENDS = frozenset({"tpu", "neuron", "furiosa"})
+# Backends that serve probe-free TeaCache for only some models: the Furiosa engine caches
+# MiniMax-H3's transformer call on RNGD (difflet.backends.furiosa.minimax_h3.teacache).
+_BACKEND_TEACACHE_SERVING_MODELS = {"furiosa": frozenset({"minimax_h3"})}
+# (backend, model) pairs whose resident video serving takes adaptive TeaCache: the engine
+# computes the block-0 probe on device, so no probe graph or host shadow is needed.
+_ADAPTIVE_VIDEO_TEACACHE_SERVING = frozenset({("furiosa", "minimax_h3")})
 
 # --cfg-parallel splits the two classifier-free-guidance branches (uncond, cond) over two rank
 # groups. Served on the native neuron backend (difflet.backends.neuron.serving) for the models
@@ -283,7 +289,12 @@ def build_serving_profile(
         teacache_speedup=teacache_speedup,
     )
     if output_modality == "video" and teacache_speedup is not None:
-        raise invalid_extra_body("resident video serving does not yet expose adaptive TeaCache.")
+        from difflet.backends.registry import current_backend
+
+        if (current_backend(), model_type) not in _ADAPTIVE_VIDEO_TEACACHE_SERVING:
+            raise invalid_extra_body(
+                "resident video serving does not yet expose adaptive TeaCache."
+            )
     canonical_shapes = None
     if shapes:
         if (model_type, output_modality) not in _MULTI_SHAPE_SERVING_MODELS:
@@ -560,7 +571,9 @@ def _validate_probe_free_teacache(
         raise invalid_extra_body(f"{active[0]} and {active[1]} are mutually exclusive.")
     if teacache_cadence is None and teacache_online_delta is None:
         return
-    supported_models = _PROBE_FREE_TEACACHE_SERVING_MODELS
+    supported_models = _BACKEND_TEACACHE_SERVING_MODELS.get(
+        current_backend(), _PROBE_FREE_TEACACHE_SERVING_MODELS
+    )
     if model_type not in supported_models:
         supported = ", ".join(sorted(supported_models))
         raise invalid_extra_body(

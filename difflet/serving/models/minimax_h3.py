@@ -196,44 +196,49 @@ def _prepare_furiosa_runtime(
         or profile.torch_compile
         or profile.attention not in (None, "cte")
         or profile.quant is not None
-        or profile.teacache_speedup is not None
-        or profile.teacache_cadence is not None
-        or profile.teacache_online_delta is not None
     ):
         raise ValueError("RNGD MiniMax-H3 profile contains an unsupported serving option")
     visible_chip_ids()
     _furiosa_text_buckets()
+    # A bad step-cache mode fails here, before a worker loads 135 GB.
+    from difflet.backends.furiosa.minimax_h3.teacache import EngineCacheConfig
+
+    EngineCacheConfig.from_profile(profile)
     print(f"[difflet serve] resolving pinned FL2VA weights for {model_id}", flush=True)
     source = resolve_hf_model_source(
         model_id,
         revision=_FURIOSA_REVISION,
         download_policy=download_policy,
-        allow_patterns=("FL2VA/**",),
+        # FL2VA holds the components; the two scheduler configs live at the snapshot root.
+        allow_patterns=("FL2VA/**", "scheduler/*", "audio_scheduler/*"),
     )
-    model_dir = Path(source.pinned_model_path) / "FL2VA"
+    snapshot_dir = Path(source.pinned_model_path)
+    model_dir = snapshot_dir / "FL2VA"
     required_files = (
         model_dir / "model_index.json",
         model_dir / "transformer" / "config.json",
         model_dir / "text_encoder" / "config.json",
         model_dir / "video_vae" / "config.json",
         model_dir / "audio_vae" / "config.json",
-        model_dir / "scheduler" / "scheduler_config.json",
-        model_dir / "audio_scheduler" / "scheduler_config.json",
+        snapshot_dir / "scheduler" / "scheduler_config.json",
+        snapshot_dir / "audio_scheduler" / "scheduler_config.json",
     )
     missing = [str(path) for path in required_files if not path.is_file()]
     if not (model_dir / "tokenizer").is_dir():
         missing.append(str(model_dir / "tokenizer"))
     for component in ("transformer", "text_encoder", "video_vae", "audio_vae"):
         weights = model_dir / component
-        if not any(weights.glob("*.safetensors")) and not any(
-            weights.glob("*.safetensors.index.json")
+        # The video VAE keeps its weights under ``video_vae/source/``.
+        if not any(weights.rglob("*.safetensors")) and not any(
+            weights.rglob("*.safetensors.index.json")
         ):
             missing.append(f"{weights} (safetensors weights/index)")
     if missing:
         raise FileNotFoundError(
             "pinned FL2VA snapshot is incomplete for furiosa-opt-engine: " + ", ".join(missing)
         )
-    source = replace(source, pinned_model_path=str(model_dir.resolve()))
+    # Keep the snapshot-relative path: the scheduler configs are found beside it.
+    source = replace(source, pinned_model_path=str(model_dir))
     process = DistributedProcessEnvironment(1, 1, 0, 0)
     allocation = WorkerAllocationSpec(
         allocation_id="minimax-h3-rngd",
@@ -286,6 +291,7 @@ def _prepare_furiosa_worker(profile: ServingProfile) -> None:
 
 def _create_furiosa_resident(*, runtime, profile, modes, log):
     from difflet.backends.furiosa.minimax_h3.resident import FuriosaMiniMaxH3Resident
+    from difflet.backends.furiosa.minimax_h3.teacache import EngineCacheConfig
 
     if set(modes) != {0}:
         raise ValueError("RNGD MiniMax-H3 currently serves text-to-video only")
@@ -297,6 +303,7 @@ def _create_furiosa_resident(*, runtime, profile, modes, log):
         num_frames=profile.num_frames,
         text_bucket=modes[0],
         log=log,
+        cache_config=EngineCacheConfig.from_profile(profile),
     )
 
 
@@ -353,8 +360,10 @@ def _validate_profile(profile: ServingProfile, *, expected_model_id: str | None 
             raise ValueError("MiniMax-H3 serving runs CP as cp_mode 'ulysses' or 'gather_kv'")
         if mode == "ulysses" and _NUM_HEADS % (tp * cp):
             raise ValueError(f"MiniMax-H3 Ulysses needs {_NUM_HEADS} heads divisible by tp*cp")
-    if profile.teacache_speedup is not None or profile.teacache_cadence is not None or (
-            profile.teacache_online_delta is not None):
+    if not _is_furiosa_backend() and (
+            profile.teacache_speedup is not None or profile.teacache_cadence is not None
+            or profile.teacache_online_delta is not None):
+        # The Furiosa engine keeps H3's step cache on device (forward_cached).
         raise ValueError("MiniMax-H3 resident serving does not support TeaCache")
 
 

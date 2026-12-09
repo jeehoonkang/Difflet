@@ -30,9 +30,15 @@ class ServingStack:
 
 
 def _replica_runtime(runtime: ResolvedRuntimeBundle, index: int) -> ResolvedRuntimeBundle:
-    """The same bundle with the plan claiming GPU ``index``."""
+    """The same bundle with the plan claiming GPU ``index`` (on Furiosa RNGD, the four
+    ``FURIOSA_VISIBLE_CHIPS`` positions of replica ``index``)."""
     plan = runtime.runtime_plan
-    environment = replace(plan.environment, available_core_ids=(index,))
+    core_ids: tuple[int, ...] = (index,)
+    if any(stage.placement == "furiosa" for stage in plan.stages):
+        from difflet.platforms.furiosa import replica_positions
+
+        core_ids = replica_positions(index)
+    environment = replace(plan.environment, available_core_ids=core_ids)
     return replace(runtime, runtime_plan=replace(plan, environment=environment))
 
 
@@ -93,7 +99,7 @@ def build_serving_stack(options: ServeOptions) -> ServingStack:
             ]
         )
         runtime = engine.replicas[0].runtime
-        print(f"[difflet serve] resident replicas: {options.replicas}, one GPU each")
+        print(f"[difflet serve] resident replicas: {options.replicas}")
     else:
         engine = ResidentWorkerServingEngine(
             runtime=runtime, orchestrator_factory=factory, config=config
